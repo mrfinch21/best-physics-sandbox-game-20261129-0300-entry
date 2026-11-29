@@ -11,7 +11,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,26 @@ mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+
+// Pre-flight: every screenshot shots.json names must be in screenshots/, and no
+// other image may ride along. A stale starter shot or a missing staged frame is
+// caught here — before buildDossier writes a dossier the judge would score on
+// the wrong frames.
+const shotsPath = join(here, 'shots.json');
+if (existsSync(shotsPath)) {
+  const listed = (JSON.parse(readFileSync(shotsPath, 'utf8')) as { name: string }[]).map((s) => s.name);
+  const present = readdirSync(join(here, 'screenshots')).filter((n) => !n.startsWith('.')).sort();
+  const missing = listed.filter((n) => !present.includes(n));
+  const extra = present.filter((n) => !listed.includes(n));
+  if (missing.length > 0 || extra.length > 0) {
+    console.error([
+      'main.ts: screenshots/ does not match shots.json:',
+      ...missing.map((n) => `  missing: ${n}`),
+      ...extra.map((n) => `  not listed in shots.json: ${n}`),
+    ].join('\n'));
+    process.exit(1);
+  }
+}
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game

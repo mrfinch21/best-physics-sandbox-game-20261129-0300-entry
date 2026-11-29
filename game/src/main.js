@@ -42,24 +42,16 @@ function saveBest(mode, value) {
   }
 }
 
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best, null);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  const input = createInput(canvas, world);
-  let screen = SCREEN_TITLE;
-  let best = readBest(world.state.mode);
-  let accumulator = 0;
-  let last = performance.now();
+/**
+ * Build the DOM chrome — toolbar, mode buttons, header controls — around the
+ * world. The same chrome renders in shot mode (input null: the buttons are
+ * inert but visible, and syncMode labels the staged scene without touching
+ * the world), so a screenshot shows the game as a player sees it, not a
+ * bare canvas. Hooks let the live game wire pause and per-mode best scores
+ * back in; the shot path passes none.
+ */
+function buildChrome(world, input, hooks = {}) {
+  const { onMode = () => {}, onPause = () => {} } = hooks;
 
   // ---- DOM: toolbar, mode buttons, header controls ----
   const toolbar = document.getElementById('toolbar');
@@ -97,20 +89,26 @@ function runGame() {
   const clearBtn = document.getElementById('clear');
 
   function selectTool(id) {
-    input.setTool(id);
+    if (input) input.setTool(id);
     for (const [key, button] of toolButtons) button.classList.toggle('active', key === id);
     const def = TOOLS.find((t) => t.id === id);
     hintEl.textContent = def ? def.hint : '';
     announce(def ? `${def.label}. ${def.hint}` : '');
   }
 
-  function selectMode(id) {
-    world.setMode(id);
-    best = readBest(id);
+  // Labels only: the mode buttons, goal line and action button for a mode,
+  // without touching the world (the shot path stages its scene first).
+  function syncMode(id) {
     for (const [key, button] of modeButtons) button.classList.toggle('active', key === id);
     goalEl.textContent = modeGoal(id);
     actionBtn.textContent = id === 'bridge' ? 'TEST BRIDGE' : id === 'cart' ? 'LAUNCH' : id === 'tower' ? 'CLICK SCENE TO FIRE' : 'FREE PLAY';
     actionBtn.disabled = id === 'tower' || id === 'free';
+  }
+
+  function selectMode(id) {
+    world.setMode(id);
+    onMode(id);
+    syncMode(id);
     announce(`${MODES.find((m) => m.id === id).label}. ${modeGoal(id)}`);
   }
 
@@ -118,7 +116,7 @@ function runGame() {
     if (world.state.mode === 'bridge') world.testBridge();
     else if (world.state.mode === 'cart') world.launchCart();
   });
-  pauseBtn.addEventListener('click', () => togglePause());
+  pauseBtn.addEventListener('click', () => onPause());
   gravityBtn.addEventListener('click', () => { world.setGravity(); refreshToggles(); });
   windBtn.addEventListener('click', () => { world.setWind(); refreshToggles(); });
   clearBtn.addEventListener('click', () => { world.reset(); announce('Cleared.'); });
@@ -132,6 +130,42 @@ function runGame() {
   function announce(message) {
     status.textContent = message;
   }
+
+  return { selectTool, selectMode, syncMode, refreshToggles, announce, scoreEl, goalEl };
+}
+
+function runShot(name) {
+  const scene = stageShot(name, world);
+  // The chrome renders around the staged scene, labelled for its mode.
+  const chrome = buildChrome(world, null);
+  chrome.selectTool('grab');
+  chrome.syncMode(world.state.mode);
+  chrome.refreshToggles();
+  // The header score matches the staged result (the end shot's banner says
+  // 400, so the header must not say 0).
+  if (scene.best > 0) chrome.scoreEl.textContent = `Score ${scene.best} · Best ${scene.best}`;
+  let painted = 0;
+  function paint() {
+    renderer.draw(world.state, scene.screen, scene.best, null);
+    painted += 1;
+    if (painted < 2) requestAnimationFrame(paint);
+    else window.__shotReady = true;
+  }
+  requestAnimationFrame(paint);
+}
+
+function runGame() {
+  const input = createInput(canvas, world);
+  let screen = SCREEN_TITLE;
+  let best = readBest(world.state.mode);
+  let accumulator = 0;
+  let last = performance.now();
+
+  const chrome = buildChrome(world, input, {
+    onMode: (id) => { best = readBest(id); },
+    onPause: () => togglePause(),
+  });
+  const { selectTool, selectMode, refreshToggles, announce, scoreEl, goalEl } = chrome;
 
   // ---- Screens and the loop ----
   let lastScoreText = '';

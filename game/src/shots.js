@@ -68,8 +68,9 @@ export function stageShot(name, world) {
   if (name === 'play') {
     buildBridge(world);
     world.testBridge();
-    // The load ball is mid-span, the truss sagging under it.
-    for (let i = 0; i < 150; i += 1) world.step(STEP);
+    // The load ball is mid-span, the truss sagging under it (90 steps ≈ 1.5s:
+    // the ball rolls at ~320px/s and crosses in ~1.9s, so 2.5s is already won).
+    for (let i = 0; i < 90; i += 1) world.step(STEP);
     return { screen: SCREEN_PLAY, best: 0 };
   }
   if (name === 'end') {
