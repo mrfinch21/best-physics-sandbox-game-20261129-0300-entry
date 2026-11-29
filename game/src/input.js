@@ -38,7 +38,7 @@ export function createInput(canvas, world) {
   }
 
   function onDown(event) {
-    if (world.state.paused) return;
+    if (world.state.paused || world.state.title) return;
     const { x, y } = toLogical(event);
     pointerDown = true;
     canvas.setPointerCapture?.(event.pointerId);

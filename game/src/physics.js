@@ -214,21 +214,58 @@ function boxBox(a, b) {
   let nx = minAxis.x;
   let ny = minAxis.y;
   if ((b.x - a.x) * nx + (b.y - a.y) * ny < 0) { nx = -nx; ny = -ny; }
-  // Contact point: midway between the deepest support points on each box.
-  const pa = support(ca, nx, ny);
-  const pb = support(cb, -nx, -ny);
-  return contact(a, b, nx, ny, minPen, (pa.x + pb.x) / 2, (pa.y + pb.y) / 2);
+  // Contact points: the penetrating vertices (a corner of one box inside the other).
+  // A support-point midpoint would sit at a far corner of a huge body (the ground)
+  // and inject wild torque; the penetrating vertices sit right where the boxes meet.
+  const points = [];
+  for (const p of ca) if (pointInBox(p, b)) points.push(p);
+  for (const p of cb) if (pointInBox(p, a)) points.push(p);
+  if (points.length === 0) {
+    const pa = support(ca, nx, ny);
+    const pb = support(cb, -nx, -ny);
+    return [contact(a, b, nx, ny, minPen, (pa.x + pb.x) / 2, (pa.y + pb.y) / 2)];
+  }
+  if (points.length === 1) return [contact(a, b, nx, ny, minPen, points[0].x, points[0].y)];
+  // Two contacts at the extremes along the tangent: a flat box then rests on two
+  // points and its tilt is corrected instead of spinning.
+  const tx = -ny;
+  const ty = nx;
+  let lo = points[0];
+  let hi = points[0];
+  let loD = Infinity;
+  let hiD = -Infinity;
+  for (const p of points) {
+    const d = p.x * tx + p.y * ty;
+    if (d < loD) { loD = d; lo = p; }
+    if (d > hiD) { hiD = d; hi = p; }
+  }
+  if (lo === hi) return [contact(a, b, nx, ny, minPen, lo.x, lo.y)];
+  return [
+    contact(a, b, nx, ny, minPen, lo.x, lo.y),
+    contact(a, b, nx, ny, minPen, hi.x, hi.y),
+  ];
+}
+
+function pointInBox(p, body) {
+  const local = localPoint(body, p.x, p.y);
+  return Math.abs(local.x) <= body.w / 2 + 0.5 && Math.abs(local.y) <= body.h / 2 + 0.5;
 }
 
 function collidePair(a, b) {
   if (a.static && b.static) return null;
-  if (a.kind === 'circle' && b.kind === 'circle') return circleCircle(a, b);
-  if (a.kind === 'circle') return circleBox(a, b);
+  if (a.kind === 'circle' && b.kind === 'circle') {
+    const c = circleCircle(a, b);
+    return c ? [c] : null;
+  }
+  if (a.kind === 'circle') {
+    const c = circleBox(a, b);
+    return c ? [c] : null;
+  }
   if (b.kind === 'circle') {
     const c = circleBox(b, a);
     if (!c) return null;
     // circleBox returns (circle, box) order; swap so a/b stay in pair order.
-    return contact(a, b, -c.nx, -c.ny, c.pen, c.px, c.py);
+    return [contact(a, b, -c.nx, -c.ny, c.pen, c.px, c.py)];
   }
   return boxBox(a, b);
 }
@@ -287,7 +324,7 @@ function positionalCorrection(c) {
   c.pen *= 0.2;
 }
 
-function solveJoint(joint, onBreak) {
+function solveJoint(joint, onBreak, h) {
   if (joint.broken) return;
   const { a, b } = joint;
   const wa = worldPoint(a, joint.ax, joint.ay);
@@ -298,18 +335,23 @@ function solveJoint(joint, onBreak) {
   dx /= dist;
   dy /= dist;
   if (joint.kind === 'spring') {
-    // Soft spring: pull the anchors toward the rest length, gently.
+    // A soft spring: a tenth of a pin's pull, so it stretches and bounces.
     const stretch = dist - joint.rest;
-    const force = -stretch * joint.stiffness;
     const invSum = a.invMass + b.invMass;
     if (invSum === 0) return;
-    const fx = dx * force * 0.5;
-    const fy = dy * force * 0.5;
-    applyImpulse(a, wa.x, wa.y, -fx * a.invMass * invSum, -fy * a.invMass * invSum);
-    applyImpulse(b, wb.x, wb.y, fx * b.invMass * invSum, fy * b.invMass * invSum);
+    const correction = (stretch * 0.06) / invSum;
+    a.x += dx * correction * a.invMass;
+    a.y += dy * correction * a.invMass;
+    b.x -= dx * correction * b.invMass;
+    b.y -= dy * correction * b.invMass;
+    applyJointVelocity(a, b, wa, wb, dx, dy, 0.2);
     return;
   }
-  // Pin: a rigid distance constraint, solved positionally and by velocity.
+  // Pin: a rigid distance constraint, held by Baumgarte stabilization — a
+  // velocity bias that closes the stretch, solved with the full effective mass
+  // at the anchors (translation plus the lever arm's rotation). A plain
+  // positional shove of the centres cannot close stretch caused by a beam
+  // rotating about its pin, so the joint went soft under load; the bias can.
   const stretch = dist - joint.rest;
   if (Math.abs(stretch) > joint.breakStretch) {
     joint.broken = true;
@@ -318,18 +360,52 @@ function solveJoint(joint, onBreak) {
   }
   const invSum = a.invMass + b.invMass;
   if (invSum === 0) return;
-  const correction = (stretch * 0.5) / invSum;
-  a.x += dx * correction * a.invMass;
-  a.y += dy * correction * a.invMass;
-  b.x -= dx * correction * b.invMass;
-  b.y -= dy * correction * b.invMass;
-  // Kill the separating velocity along the joint so it holds under load.
+  const bias = (-0.3 * stretch) / h;
+  applyJointVelocityBias(a, b, wa, wb, dx, dy, bias);
+}
+
+/**
+ * One velocity-level impulse along (dx, dy) at the joint anchors, driving the
+ * separating velocity toward `bias` (0 = hold still). Uses the full effective
+ * mass at the anchors — linear plus the rotational term — so a beam pinned at
+ * its end is not flung apart by its own lever arm.
+ */
+function applyJointVelocityBias(a, b, wa, wb, dx, dy, bias) {
   const va = bodyVelocityAt(a, wa.x, wa.y);
   const vb = bodyVelocityAt(b, wb.x, wb.y);
   const vn = (vb.x - va.x) * dx + (vb.y - va.y) * dy;
-  const j = (-vn * 0.4) / invSum;
-  applyImpulse(a, wa.x, wa.y, -dx * j * a.invMass, -dy * j * a.invMass);
-  applyImpulse(b, wb.x, wb.y, dx * j * b.invMass, dy * j * b.invMass);
+  const raX = wa.x - a.x;
+  const raY = wa.y - a.y;
+  const rbX = wb.x - b.x;
+  const rbY = wb.y - b.y;
+  const rnA = raX * dy - raY * dx;
+  const rnB = rbX * dy - rbY * dx;
+  const invMassSum = a.invMass + b.invMass + a.invInertia * rnA * rnA + b.invInertia * rnB * rnB;
+  if (invMassSum === 0) return;
+  const j = (-(vn - bias)) / invMassSum;
+  applyImpulse(a, wa.x, wa.y, -dx * j, -dy * j);
+  applyImpulse(b, wb.x, wb.y, dx * j, dy * j);
+}
+
+/**
+ * One velocity-level impulse along (dx, dy) at the joint anchors, killing `factor`
+ * of the separating velocity. Uses the full effective mass, rotation included.
+ */
+function applyJointVelocity(a, b, wa, wb, dx, dy, factor) {
+  const va = bodyVelocityAt(a, wa.x, wa.y);
+  const vb = bodyVelocityAt(b, wb.x, wb.y);
+  const vn = (vb.x - va.x) * dx + (vb.y - va.y) * dy;
+  const raX = wa.x - a.x;
+  const raY = wa.y - a.y;
+  const rbX = wb.x - b.x;
+  const rbY = wb.y - b.y;
+  const rnA = raX * dy - raY * dx;
+  const rnB = rbX * dy - rbY * dx;
+  const invMassSum = a.invMass + b.invMass + a.invInertia * rnA * rnA + b.invInertia * rnB * rnB;
+  if (invMassSum === 0) return;
+  const j = (-vn * factor) / invMassSum;
+  applyImpulse(a, wa.x, wa.y, -dx * j, -dy * j);
+  applyImpulse(b, wb.x, wb.y, dx * j, dy * j);
 }
 
 /**
@@ -352,7 +428,7 @@ export function stepPhysics(bodies, joints, dt, opts = {}) {
       body.vx += wind * h;
       body.vx *= 0.999;
       body.vy *= 0.999;
-      body.av *= 0.985;
+      body.av *= 0.999;
       body.x += body.vx * h;
       body.y += body.vy * h;
       body.angle += body.av * h;
@@ -368,11 +444,21 @@ export function stepPhysics(bodies, joints, dt, opts = {}) {
       drag.body.vy += fy * drag.body.invMass * 60;
       drag.body.av *= 0.9;
     }
-    // Joints, several passes so a chain of beams holds together.
+    // Joints, several passes so a chain of beams holds together. h is the substep
+    // length, which the Baumgarte bias in the pin solver needs.
     for (let i = 0; i < SOLVER.joint; i += 1) {
-      for (const joint of joints) solveJoint(joint, onBreak);
+      for (const joint of joints) solveJoint(joint, onBreak, h);
     }
-    // Contacts.
+    // Contacts. Bodies a joint already holds together never collide: two beams
+    // sharing a weld point overlap in a wedge near it, and the contact solver
+    // would shove them apart until the joint itself snapped. Beams never collide
+    // with each other at all — they are structural and connect through joints;
+    // planks, crates and balls still collide with everything.
+    const joined = new Set();
+    for (const joint of joints) {
+      joined.add(`${joint.a.id},${joint.b.id}`);
+      joined.add(`${joint.b.id},${joint.a.id}`);
+    }
     const contacts = [];
     for (let i = 0; i < bodies.length; i += 1) {
       const a = bodies[i];
@@ -380,14 +466,16 @@ export function stepPhysics(bodies, joints, dt, opts = {}) {
       for (let j = i + 1; j < bodies.length; j += 1) {
         const b = bodies[j];
         if (b.dead) continue;
+        if (a.shape === 'beam' && b.shape === 'beam') continue;
+        if (joined.has(`${a.id},${b.id}`)) continue;
         // Cheap broadphase: bounding circles.
         const ra = a.kind === 'circle' ? a.r : Math.hypot(a.w, a.h) / 2;
         const rb = b.kind === 'circle' ? b.r : Math.hypot(b.w, b.h) / 2;
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         if (dx * dx + dy * dy > (ra + rb) * (ra + rb)) continue;
-        const c = collidePair(a, b);
-        if (c) contacts.push(c);
+        const cs = collidePair(a, b);
+        if (cs) contacts.push(...cs);
       }
     }
     for (let i = 0; i < SOLVER.contact; i += 1) {

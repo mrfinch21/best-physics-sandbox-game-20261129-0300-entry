@@ -10,12 +10,13 @@ export const STEP = 1 / 60;
 export const GRAVITY = 1500;
 
 /** Solver iterations per fixed step. */
-export const SOLVER = { contact: 6, joint: 4, substeps: 2 };
+export const SOLVER = { contact: 6, joint: 16, substeps: 2 };
 
 /** Material table: density (mass per area, arbitrary units), friction, restitution. */
 export const MATERIALS = {
   wood:   { density: 0.55, friction: 0.55, restitution: 0.08, base: '#b07a3e', dark: '#8a5c28', light: '#d9a55c' },
-  metal:  { density: 2.1,  friction: 0.35, restitution: 0.18, base: '#8f9aa8', dark: '#5d6875', light: '#c3cfdb' },
+  metal:  { density: 1.4,  friction: 0.35, restitution: 0.18, base: '#8f9aa8', dark: '#5d6875', light: '#c3cfdb' },
+  steel:  { density: 2.6,  friction: 0.3,  restitution: 0.15, base: '#6e7a88', dark: '#454f5a', light: '#aeb9c6' },
   stone:  { density: 1.7,  friction: 0.75, restitution: 0.04, base: '#9a938a', dark: '#6f6960', light: '#c4bcb0' },
   rubber: { density: 0.8,  friction: 0.95, restitution: 0.55, base: '#3e4a5a', dark: '#2a3340', light: '#5d6d80' },
   glass:  { density: 0.9,  friction: 0.2,  restitution: 0.3,  base: '#a8d8e0', dark: '#6fa8b5', light: '#d8f0f4' },
@@ -43,7 +44,7 @@ export const MODES = [
 ];
 
 export const CHALLENGE = {
-  bridge: { budget: 12, gapLeft: 430, gapRight: 850, loadX: 330, loadY: 560, loadR: 26, targetX: 880 },
+  bridge: { budget: 12, gapLeft: 430, gapRight: 850, loadX: 330, loadY: 560, loadR: 22, targetX: 880 },
   tower:  { balls: 3, platformX: 880, platformY: 560, platformW: 260, needToppled: 0.8, cannonX: 130, cannonY: 560 },
   cart:   { flagX: 1130, rampX: 120, rampY: 560, launchPower: 520 },
 };

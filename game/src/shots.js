@@ -23,30 +23,32 @@ function buildYard(world) {
   world.spawnBall(980, 300, 0);
 }
 
-/** A truss bridge across the chasm, then the load ball rolls onto it. */
+/** An under-slung truss across the chasm, then the load ball rolls onto it. The deck
+ * (two chord beams) is the only thing at the ball's level — the king post and the
+ * diagonals hang below it, so nothing stands in the ball's path. */
 function buildBridge(world) {
   world.setMode('bridge');
   const g = world.spawnSpan.bind(world);
-  // Bottom chord the ball rolls on, two overlapping beams.
-  g(430, 632, 690, 632, 'beam');
-  g(560, 632, 850, 632, 'beam');
-  // Top chord and the diagonals that triangulate it.
-  g(500, 600, 780, 600, 'beam');
-  g(430, 640, 500, 600, 'beam');
-  g(640, 632, 640, 600, 'beam');
-  g(850, 640, 780, 600, 'beam');
-  // A couple of deck planks for looks.
-  g(480, 620, 620, 620, 'plank');
-  g(660, 620, 800, 620, 'plank');
+  // Deck: two chord beams meeting at the centre post (their ends sit inside the
+  // cliff tops at y 642, so they weld to the ground there).
+  g(430, 642, 640, 642, 'beam');
+  g(640, 642, 850, 642, 'beam');
+  // King post hanging below the centre, and the two diagonals from the cliffs
+  // down to its foot: together they triangulate the span.
+  g(640, 642, 640, 700, 'beam');
+  g(430, 642, 640, 700, 'beam');
+  g(850, 642, 640, 700, 'beam');
 }
 
 /** Three cannon shots at the tower, spaced so each lands before the next fires. */
 function toppleTower(world) {
   world.setMode('tower');
+  // Three cannon shots sweeping the tower's second row, spaced so each lands
+  // before the next fires: the middle gives way and the pyramid comes down.
   const shots = [
-    { at: 0, x: 1010, y: 520 },
-    { at: 72, x: 1010, y: 420 },
-    { at: 144, x: 1010, y: 330 },
+    { at: 0, x: 960, y: 500 },
+    { at: 72, x: 1010, y: 500 },
+    { at: 144, x: 1060, y: 500 },
   ];
   let fired = 0;
   for (let step = 0; step < 600; step += 1) {

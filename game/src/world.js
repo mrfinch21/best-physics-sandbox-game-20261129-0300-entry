@@ -29,6 +29,8 @@ export function createWorld(random) {
     dragStart: null, // { x, y } while dragging a plank/beam
     test: 'idle', // bridge test: idle | running | won | lost
     testTimer: 0,
+    towerSettle: 0, // seconds since the last ball ran out, before judging
+    cartTimer: 0, // seconds since launch, before judging by distance
     loadBall: null,
     towerBlocks: [],
     towerTotal: 0,
@@ -54,6 +56,8 @@ export function createWorld(random) {
     state.ballsLeft = 0;
     state.test = 'idle';
     state.testTimer = 0;
+    state.towerSettle = 0;
+    state.cartTimer = 0;
     state.loadBall = null;
     state.towerBlocks = [];
     state.towerTotal = 0;
@@ -121,7 +125,9 @@ export function createWorld(random) {
   function setupTower() {
     const c = CHALLENGE.tower;
     const size = 46;
-    const rows = [5, 4, 3, 2, 1];
+    // A pyramid with a gap in the second row: the missing crates make it properly
+    // tippy — a good hit brings the whole stack down, a glancing one does not.
+    const rows = [5, 3, 2, 1];
     const baseY = c.platformY - size / 2;
     const cx = c.platformX + c.platformW / 2;
     rows.forEach((count, row) => {
@@ -208,15 +214,24 @@ export function createWorld(random) {
     countPart();
     if (isBeam) {
       // Weld each end to the first body it overlaps there (ground included).
+      // A weld is TWO pin joints, one each side of the beam's centreline: a single
+      // pin is a hinge and the joint would rotate under load, but two pins 9 px
+      // apart lock the angle, so a bolted beam stays bolted.
       for (const end of [0, 1]) {
         const ex = x1 + Math.cos(angle) * clamped * end;
         const ey = y1 + Math.sin(angle) * clamped * end;
         for (const other of state.bodies) {
           if (other === body || other.dead) continue;
           if (bodyContains(other, ex, ey)) {
-            const local = localPoint(other, ex, ey);
-            const beamLocal = localPoint(body, ex, ey);
-            state.joints.push(createJoint(body, other, beamLocal.x, beamLocal.y, local.x, local.y, { breakStretch: 22 }));
+            const px = -Math.sin(angle);
+            const py = Math.cos(angle);
+            for (const off of [-4.5, 4.5]) {
+              const wx = ex + px * off;
+              const wy = ey + py * off;
+              const local = localPoint(other, wx, wy);
+              const beamLocal = localPoint(body, wx, wy);
+              state.joints.push(createJoint(body, other, beamLocal.x, beamLocal.y, local.x, local.y, { breakStretch: 40 }));
+            }
             break;
           }
         }
@@ -301,8 +316,11 @@ export function createWorld(random) {
       return;
     }
     const c = CHALLENGE.bridge;
-    const ball = createBody('circle', c.loadX, c.loadY, { r: c.loadR, material: 'metal', shape: 'load' });
-    ball.vx = 250;
+    // Spawned already rolling at ground level (vx matched by spin, so no landing
+    // impact eats its speed): a real load ball rolls in from the left.
+    const ball = createBody('circle', c.loadX, FIELD.groundY - c.loadR, { r: c.loadR, material: 'steel', shape: 'load' });
+    ball.vx = 320;
+    ball.av = 320 / c.loadR;
     state.bodies.push(ball);
     state.loadBall = ball;
     state.test = 'running';
@@ -321,7 +339,7 @@ export function createWorld(random) {
     const dy = ty - my;
     // Ballistic aim: the low arc that lands on the clicked point at cannon speed.
     // (Solve tan(theta) from the projectile equation; fall back to 45 degrees.)
-    const speed = 980;
+    const speed = 1150;
     const g = 1500;
     const disc = speed ** 4 - g * (g * dx * dx + 2 * dy * speed * speed);
     let vx;
@@ -336,7 +354,7 @@ export function createWorld(random) {
       vx = speed * Math.cos(angle);
       vy = -speed * Math.sin(angle);
     }
-    const ball = createBody('circle', mx, my, { r: 22, material: 'metal', shape: 'wrecker' });
+    const ball = createBody('circle', mx, my, { r: 22, material: 'steel', shape: 'wrecker' });
     ball.vx = vx;
     ball.vy = vy;
     state.bodies.push(ball);
@@ -402,15 +420,17 @@ export function createWorld(random) {
         state.score = toppled * 25 + state.ballsLeft * 150;
         finishChallenge(true, 'Tower toppled!', `${toppled} of ${state.towerTotal} blocks down — ${Math.round(fraction * 100)}% cleared. Score ${state.score}.`);
       } else if (!state.result && state.ballsLeft === 0) {
-        // Wait for the last balls to settle before calling it.
-        const moving = state.bodies.some((b) => !b.static && !b.dead && !b.asleep && Math.hypot(b.vx, b.vy) > 30);
-        if (!moving) {
+        // Balls roll for a long time (no rolling friction), so judge on a timer
+        // after the last ball, not on everything coming to rest.
+        state.towerSettle += dt;
+        if (state.towerSettle > 5) {
           state.score = toppled * 25;
           finishChallenge(false, 'Out of balls', `${toppled} of ${state.towerTotal} blocks down — needed ${Math.round(CHALLENGE.tower.needToppled * 100)}%. Score ${state.score}.`);
         }
       }
     }
     if (state.mode === 'cart' && state.cartLaunched) {
+      state.cartTimer += dt;
       let best = 0;
       for (const body of state.cartParts) {
         if (!body.dead) best = Math.max(best, body.x);
@@ -421,7 +441,7 @@ export function createWorld(random) {
         finishChallenge(true, 'Flag reached!', `The cart rolled ${Math.round(best)}px to the flag. Score ${state.score}.`);
       } else if (!state.result) {
         const moving = state.cartParts.some((b) => !b.dead && !b.asleep && Math.hypot(b.vx, b.vy) > 25);
-        if (!moving && state.cartParts.length > 0) {
+        if ((!moving && state.cartParts.length > 0) || state.cartTimer > 12) {
           state.score = Math.round(state.cartBest * 2);
           finishChallenge(false, 'Cart stopped short', `Best distance ${Math.round(state.cartBest)}px — the flag is at ${CHALLENGE.cart.flagX}px. Rebuild and launch again.`);
         }
@@ -439,7 +459,7 @@ export function createWorld(random) {
       wind,
       drag: state.drag,
       events,
-      onBreak,
+      onBreak: onJointBreak,
     });
     for (const event of events) {
       spawnParticles(event.x, event.y, 4, '#cbb98a', 'dust');

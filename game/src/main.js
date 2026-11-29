@@ -168,6 +168,7 @@ function runGame() {
     accumulator = 0;
     screen = SCREEN_PLAY;
     world.state.paused = false;
+    world.state.title = false;
     announce('Playing. Build something.');
   }
 
@@ -207,6 +208,12 @@ function runGame() {
   selectTool('grab');
   selectMode('free');
   refreshToggles();
+  // The title screen starts on a canvas click as well as on Space/Enter; the
+  // input layer ignores clicks while world.state.title is set (see input.js).
+  world.state.title = true;
+  canvas.addEventListener('pointerdown', () => {
+    if (screen === SCREEN_TITLE) startGame();
+  });
   announce('Timberworks. Click anywhere to start.');
   // Debug handle for playtests: state, score and a one-line summary.
   window.__timber = {
