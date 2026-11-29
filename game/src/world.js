@@ -1,124 +1,510 @@
-// The game's rules and state, with no drawing and no browser in it: the player's paddle, the
-// pool of falling blocks and coins, spawning, collisions, score, lives and level. step() advances
-// one fixed step and returns what happened as bit flags, so the caller can react without the
-// world knowing about screens or sound. Nothing here allocates after createWorld returns.
-import { BLOCK, COIN, FIELD, LEVEL, LIVES, PLAYER, POOL_SIZE } from './config.js';
+// Timberworks' rules and state, with no drawing and no browser in it: bodies and joints,
+// the build tools, the three staged challenges, particles, shake and score. step()
+// advances one fixed step; the caller passes the pointer state for dragging.
+import { CHALLENGE, FIELD, MODES, STEP } from './config.js';
+import { bodyContains, createBody, createJoint, explode, localPoint, stepPhysics, worldPoint } from './physics.js';
 
-export const KIND_BLOCK = 0;
-export const KIND_COIN = 1;
+export const MAX_PARTICLES = 240;
 
-export const EVENT_HIT = 1;
-export const EVENT_COIN = 2;
-export const EVENT_OVER = 4;
-
-function overlaps(a, b) {
-  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
+function groundBox(cx, top, w, h) {
+  return createBody('box', cx, top + h / 2, { w, h, material: 'stone', static: true });
 }
 
 export function createWorld(random) {
-  const player = { x: 0, y: FIELD.groundY - PLAYER.height, width: PLAYER.width, height: PLAYER.height, invulnerable: 0 };
-  const items = [];
-  for (let index = 0; index < POOL_SIZE; index += 1) {
-    items.push({ active: false, kind: KIND_BLOCK, x: 0, y: 0, width: 0, height: 0, speed: 0 });
-  }
-  const state = { player, items, score: 0, lives: LIVES, level: 1, elapsed: 0, blockTimer: 0, coinTimer: 0 };
+  const state = {
+    mode: 'free',
+    bodies: [],
+    joints: [],
+    particles: [],
+    score: 0,
+    result: null, // 'won' | 'lost' | null
+    banner: null, // { title, sub, kind } drawn over the scene
+    partsUsed: 0,
+    ballsLeft: 0,
+    gravityScale: 1,
+    windOn: false,
+    paused: false,
+    drag: null, // { body, lx, ly, x, y }
+    springFrom: null, // { body, x, y } while placing a spring
+    dragStart: null, // { x, y } while dragging a plank/beam
+    test: 'idle', // bridge test: idle | running | won | lost
+    testTimer: 0,
+    loadBall: null,
+    towerBlocks: [],
+    towerTotal: 0,
+    cartParts: [],
+    cartBest: 0,
+    cartLaunched: false,
+    shake: 0,
+    elapsed: 0,
+    message: '',
+  };
 
-  function reset() {
-    player.x = (FIELD.width - player.width) / 2;
-    player.invulnerable = 0;
-    for (const item of items) item.active = false;
+  function clearDynamics() {
+    state.bodies = state.bodies.filter((b) => b.static);
+    state.joints = [];
+    state.particles = [];
+    state.drag = null;
+    state.springFrom = null;
+    state.dragStart = null;
     state.score = 0;
-    state.lives = LIVES;
-    state.level = 1;
-    state.elapsed = 0;
-    state.blockTimer = BLOCK.interval;
-    state.coinTimer = COIN.interval;
+    state.result = null;
+    state.banner = null;
+    state.partsUsed = 0;
+    state.ballsLeft = 0;
+    state.test = 'idle';
+    state.testTimer = 0;
+    state.loadBall = null;
+    state.towerBlocks = [];
+    state.towerTotal = 0;
+    state.cartParts = [];
+    state.cartBest = 0;
+    state.cartLaunched = false;
+    state.shake = 0;
   }
 
-  function freeItem() {
-    for (let index = 0; index < items.length; index += 1) if (!items[index].active) return items[index];
-    return null;
+  function addStatic(body) {
+    state.bodies.push(body);
+    return body;
   }
 
-  function spawnBlock() {
-    const item = freeItem();
-    if (item === null) return;
-    item.active = true;
-    item.kind = KIND_BLOCK;
-    item.width = BLOCK.minWidth + random() * (BLOCK.maxWidth - BLOCK.minWidth);
-    item.height = BLOCK.height;
-    item.x = random() * (FIELD.width - item.width);
-    item.y = -item.height;
-    item.speed = BLOCK.speed + BLOCK.speedPerLevel * (state.level - 1) + random() * BLOCK.speedJitter;
-  }
-
-  function spawnCoin() {
-    const item = freeItem();
-    if (item === null) return;
-    item.active = true;
-    item.kind = KIND_COIN;
-    item.width = COIN.size;
-    item.height = COIN.size;
-    item.x = random() * (FIELD.width - item.width);
-    item.y = -item.height;
-    item.speed = COIN.speed + COIN.speedPerLevel * (state.level - 1);
-  }
-
-  function blockInterval() {
-    return Math.max(BLOCK.minInterval, BLOCK.interval * BLOCK.intervalScale ** (state.level - 1));
-  }
-
-  /**
-   * One fixed step. `direction` is -1, 0 or 1 (left, still, right). With `harmless` set (the title
-   * screen's backdrop) things fall but nothing touches the player and nothing scores.
-   */
-  function step(dt, direction, harmless) {
-    let events = 0;
-    state.elapsed += dt;
-    state.level = Math.min(LEVEL.max, 1 + Math.floor(state.elapsed / LEVEL.seconds));
-
-    player.x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * dt));
-    if (player.invulnerable > 0) player.invulnerable = Math.max(0, player.invulnerable - dt);
-
-    state.blockTimer -= dt;
-    if (state.blockTimer <= 0) {
-      spawnBlock();
-      state.blockTimer += blockInterval();
+  /** Lay the static scenery for a mode: ground, chasm, platform, ramp, walls. */
+  function buildScenery(mode) {
+    // Keep nothing: rebuild the whole static set.
+    state.bodies = [];
+    // Edge walls keep everything inside the yard.
+    addStatic(createBody('box', -24, 360, { w: 48, h: 720, material: 'stone', static: true }));
+    addStatic(createBody('box', FIELD.width + 24, 360, { w: 48, h: 720, material: 'stone', static: true }));
+    if (mode === 'bridge') {
+      addStatic(groundBox(CHALLENGE.bridge.gapLeft / 2, FIELD.groundY, CHALLENGE.bridge.gapLeft, 80));
+      const rightW = FIELD.width - CHALLENGE.bridge.gapRight;
+      addStatic(groundBox(CHALLENGE.bridge.gapRight + rightW / 2, FIELD.groundY, rightW, 80));
+    } else {
+      addStatic(groundBox(FIELD.width / 2, FIELD.groundY, FIELD.width, 80));
     }
-    state.coinTimer -= dt;
-    if (state.coinTimer <= 0) {
-      spawnCoin();
-      state.coinTimer += COIN.interval + random() * COIN.intervalJitter;
+    if (mode === 'tower') {
+      const c = CHALLENGE.tower;
+      addStatic(createBody('box', c.platformX + c.platformW / 2, c.platformY + 40, { w: c.platformW, h: 80, material: 'stone', static: true }));
     }
+    if (mode === 'cart') {
+      // A launch ramp on the left: a tilted steel plate.
+      addStatic(createBody('box', 210, 606, { w: 280, h: 22, angle: -0.38, material: 'metal', static: true }));
+    }
+  }
 
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index];
-      if (!item.active) continue;
-      item.y += item.speed * dt;
-      if (item.y > FIELD.groundY) {
-        item.active = false;
-        if (item.kind === KIND_BLOCK && !harmless) state.score += BLOCK.dodgePoints;
-        continue;
+  function spawnCrate(x, y, size, material) {
+    const body = createBody('box', x, y, { w: size, h: size, material: material ?? 'wood' });
+    state.bodies.push(body);
+    return body;
+  }
+
+  function spawnBallAt(x, y, r, material) {
+    const body = createBody('circle', x, y, { r, material: material ?? 'rubber' });
+    state.bodies.push(body);
+    return body;
+  }
+
+  function setupFree() {
+    spawnCrate(300, 560, 56);
+    spawnCrate(360, 560, 56);
+    spawnCrate(330, 500, 56);
+    spawnBallAt(520, 580, 30);
+    spawnBallAt(760, 580, 22, 'metal');
+    state.message = 'Free Play — build anything. Drag parts, stack them, knock them down.';
+  }
+
+  function setupBridge() {
+    state.ballsLeft = 0;
+    state.message = `Bridge the Gap — span the chasm with at most ${CHALLENGE.bridge.budget} parts, then press TEST.`;
+  }
+
+  function setupTower() {
+    const c = CHALLENGE.tower;
+    const size = 46;
+    const rows = [5, 4, 3, 2, 1];
+    const baseY = c.platformY - size / 2;
+    const cx = c.platformX + c.platformW / 2;
+    rows.forEach((count, row) => {
+      const y = baseY - row * size;
+      for (let i = 0; i < count; i += 1) {
+        const x = cx + (i - (count - 1) / 2) * (size + 2);
+        const body = spawnCrate(x, y, size, row % 2 === 0 ? 'wood' : 'stone');
+        state.towerBlocks.push({ body, homeX: x, homeY: y });
       }
-      if (harmless || !overlaps(item, player)) continue;
-      if (item.kind === KIND_COIN) {
-        item.active = false;
-        state.score += COIN.points;
-        events |= EVENT_COIN;
-      } else if (player.invulnerable === 0) {
-        item.active = false;
-        state.lives -= 1;
-        player.invulnerable = PLAYER.invulnerable;
-        events |= EVENT_HIT;
-        if (state.lives === 0) {
-          events |= EVENT_OVER;
-          break;
+    });
+    state.towerTotal = state.towerBlocks.length;
+    state.ballsLeft = c.balls;
+    state.message = 'Topple the Tower — click anywhere to fire a wrecking ball from the cannon.';
+  }
+
+  function setupCart() {
+    state.message = 'Cart to the Flag — build a cart on the ramp (chassis + wheels), then press LAUNCH.';
+  }
+
+  function setMode(mode) {
+    state.mode = mode;
+    clearDynamics();
+    buildScenery(mode);
+    if (mode === 'free') setupFree();
+    else if (mode === 'bridge') setupBridge();
+    else if (mode === 'tower') setupTower();
+    else if (mode === 'cart') setupCart();
+  }
+
+  function countPart() {
+    if (state.mode === 'bridge') {
+      state.partsUsed += 1;
+      if (state.partsUsed > CHALLENGE.bridge.budget) {
+        state.banner = { title: 'Over budget!', sub: `Bridge parts: ${state.partsUsed} / ${CHALLENGE.bridge.budget} — erase something first.`, kind: 'bad' };
+      }
+    }
+  }
+
+  function spawnBall(x, y) {
+    countPart();
+    return spawnBallAt(x, y, 24 + random() * 10, 'rubber');
+  }
+
+  function spawnBox(x, y) {
+    countPart();
+    return spawnCrate(x, y, 48 + random() * 16);
+  }
+
+  function spawnWheel(x, y) {
+    countPart();
+    const wheel = createBody('circle', x, y, { r: 24, material: 'rubber', shape: 'wheel' });
+    state.bodies.push(wheel);
+    // A wheel dropped onto a chassis welds an axle to it.
+    for (const body of state.bodies) {
+      if (body === wheel || body.static || body.kind !== 'box') continue;
+      if (bodyContains(body, x, y)) {
+        const local = localPoint(body, x, y);
+        state.joints.push(createJoint(wheel, body, 0, 0, local.x, local.y, { breakStretch: 40 }));
+        break;
+      }
+    }
+    return wheel;
+  }
+
+  /** Lay a plank (loose timber) or a beam (steel, welds to what it touches). */
+  function spawnSpan(x1, y1, x2, y2, kind) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 24) return null;
+    const clamped = Math.min(len, 320);
+    const angle = Math.atan2(dy, dx);
+    const cx = x1 + (Math.cos(angle) * clamped) / 2;
+    const cy = y1 + (Math.sin(angle) * clamped) / 2;
+    const isBeam = kind === 'beam';
+    const body = createBody('box', cx, cy, {
+      w: clamped,
+      h: isBeam ? 10 : 13,
+      angle,
+      material: isBeam ? 'metal' : 'wood',
+      shape: isBeam ? 'beam' : 'plank',
+    });
+    state.bodies.push(body);
+    countPart();
+    if (isBeam) {
+      // Weld each end to the first body it overlaps there (ground included).
+      for (const end of [0, 1]) {
+        const ex = x1 + Math.cos(angle) * clamped * end;
+        const ey = y1 + Math.sin(angle) * clamped * end;
+        for (const other of state.bodies) {
+          if (other === body || other.dead) continue;
+          if (bodyContains(other, ex, ey)) {
+            const local = localPoint(other, ex, ey);
+            const beamLocal = localPoint(body, ex, ey);
+            state.joints.push(createJoint(body, other, beamLocal.x, beamLocal.y, local.x, local.y, { breakStretch: 22 }));
+            break;
+          }
         }
       }
     }
-    return events;
+    return body;
   }
 
-  reset();
-  return { state, reset, step };
+  function spawnSpring(x, y) {
+    // First click picks a body; the second click links it with a spring.
+    let hit = null;
+    for (let i = state.bodies.length - 1; i >= 0; i -= 1) {
+      const body = state.bodies[i];
+      if (!body.static && !body.dead && bodyContains(body, x, y)) { hit = body; break; }
+    }
+    if (!hit) {
+      state.springFrom = null;
+      return null;
+    }
+    if (!state.springFrom) {
+      state.springFrom = { body: hit, x, y };
+      return null;
+    }
+    const from = state.springFrom;
+    state.springFrom = null;
+    if (from.body === hit) return null;
+    const aLocal = localPoint(from.body, from.x, from.y);
+    const bLocal = localPoint(hit, x, y);
+    const joint = createJoint(from.body, hit, aLocal.x, aLocal.y, bLocal.x, bLocal.y, { kind: 'spring', stiffness: 0.22 });
+    state.joints.push(joint);
+    countPart();
+    return joint;
+  }
+
+  function removeBodyAt(x, y) {
+    for (let i = state.bodies.length - 1; i >= 0; i -= 1) {
+      const body = state.bodies[i];
+      if (!body.static && !body.dead && bodyContains(body, x, y)) {
+        body.dead = true;
+        spawnParticles(x, y, 10, '#c9a06a', 'splinter');
+        return body;
+      }
+    }
+    return null;
+  }
+
+  function spawnParticles(x, y, count, color, kind) {
+    for (let i = 0; i < count && state.particles.length < MAX_PARTICLES; i += 1) {
+      const angle = random() * Math.PI * 2;
+      const speed = 40 + random() * (kind === 'blast' ? 420 : 160);
+      state.particles.push({
+        x, y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 60,
+        life: 0,
+        maxLife: 0.4 + random() * 0.7,
+        size: 2 + random() * (kind === 'dust' ? 5 : 3),
+        color,
+        kind,
+      });
+    }
+  }
+
+  function onJointBreak(joint, x, y) {
+    spawnParticles(x, y, 8, '#d9a55c', 'splinter');
+    state.shake = Math.min(10, state.shake + 4);
+  }
+
+  function detonate(x, y) {
+    explode(state.bodies, state.joints, x, y, 170, 26, onJointBreak);
+    spawnParticles(x, y, 26, '#f2b23e', 'blast');
+    spawnParticles(x, y, 14, '#8a8f96', 'dust');
+    state.shake = 14;
+  }
+
+  // ---- Challenges ----
+
+  function testBridge() {
+    if (state.mode !== 'bridge' || state.test === 'running') return;
+    if (state.partsUsed === 0) {
+      state.banner = { title: 'Build first!', sub: 'Lay planks and beams across the chasm, then press TEST.', kind: 'bad' };
+      return;
+    }
+    const c = CHALLENGE.bridge;
+    const ball = createBody('circle', c.loadX, c.loadY, { r: c.loadR, material: 'metal', shape: 'load' });
+    ball.vx = 250;
+    state.bodies.push(ball);
+    state.loadBall = ball;
+    state.test = 'running';
+    state.testTimer = 0;
+    state.result = null;
+    state.banner = null;
+    state.message = 'Bridge test running — the load ball is rolling…';
+  }
+
+  function fireCannon(tx, ty) {
+    if (state.mode !== 'tower' || state.ballsLeft <= 0) return null;
+    const c = CHALLENGE.tower;
+    const mx = c.cannonX + 40;
+    const my = c.cannonY - 30;
+    const dx = tx - mx;
+    const dy = ty - my;
+    // Ballistic aim: the low arc that lands on the clicked point at cannon speed.
+    // (Solve tan(theta) from the projectile equation; fall back to 45 degrees.)
+    const speed = 980;
+    const g = 1500;
+    const disc = speed ** 4 - g * (g * dx * dx + 2 * dy * speed * speed);
+    let vx;
+    let vy;
+    if (disc > 0 && dx > 0) {
+      const tan = (speed * speed - Math.sqrt(disc)) / (g * dx);
+      const angle = Math.atan(tan);
+      vx = speed * Math.cos(angle);
+      vy = -speed * Math.sin(angle);
+    } else {
+      const angle = Math.PI / 4;
+      vx = speed * Math.cos(angle);
+      vy = -speed * Math.sin(angle);
+    }
+    const ball = createBody('circle', mx, my, { r: 22, material: 'metal', shape: 'wrecker' });
+    ball.vx = vx;
+    ball.vy = vy;
+    state.bodies.push(ball);
+    state.ballsLeft -= 1;
+    state.shake = Math.min(12, state.shake + 5);
+    spawnParticles(mx, my, 8, '#c9c9c9', 'dust');
+    return ball;
+  }
+
+  function launchCart() {
+    if (state.mode !== 'cart' || state.cartLaunched) return;
+    state.cartLaunched = true;
+    state.cartParts = state.bodies.filter((b) => !b.static && !b.dead && b.x < 460 && b.y > 460);
+    const power = CHALLENGE.cart.launchPower;
+    for (const body of state.cartParts) {
+      body.vx += power * body.invMass * 90;
+      body.vy -= 60;
+      body.asleep = false;
+      body.sleepTimer = 0;
+    }
+    state.shake = Math.min(10, state.shake + 4);
+    state.message = 'Cart launched — roll it to the flag!';
+  }
+
+  function towerToppledCount() {
+    let toppled = 0;
+    for (const entry of state.towerBlocks) {
+      const { body, homeX, homeY } = entry;
+      if (body.dead) { toppled += 1; continue; }
+      const moved = Math.hypot(body.x - homeX, body.y - homeY);
+      const offPlatform = body.x < CHALLENGE.tower.platformX - 30 || body.x > CHALLENGE.tower.platformX + CHALLENGE.tower.platformW + 30;
+      if (moved > 70 || offPlatform || body.y > CHALLENGE.tower.platformY + 60) toppled += 1;
+    }
+    return toppled;
+  }
+
+  function finishChallenge(won, title, sub) {
+    state.result = won ? 'won' : 'lost';
+    state.score = won ? state.score : state.score;
+    state.banner = { title, sub, kind: won ? 'good' : 'bad' };
+  }
+
+  function updateChallenges(dt) {
+    if (state.mode === 'bridge' && state.test === 'running' && state.loadBall) {
+      const ball = state.loadBall;
+      state.testTimer += dt;
+      if (ball.dead || ball.y > 760) {
+        state.test = 'lost';
+        finishChallenge(false, 'Into the chasm!', 'The load ball fell. Rebuild the bridge and test again.');
+      } else if (ball.x > CHALLENGE.bridge.targetX && ball.y < FIELD.groundY + 4) {
+        state.test = 'won';
+        state.score = Math.max(100, 1200 - 60 * state.partsUsed);
+        finishChallenge(true, 'Bridge holds!', `The load ball crossed on ${state.partsUsed} parts. Score ${state.score}.`);
+      } else if (state.testTimer > 8) {
+        state.test = 'lost';
+        finishChallenge(false, 'The ball stalled', 'It stopped short of the far cliff. Give the bridge a flatter run.');
+      }
+    }
+    if (state.mode === 'tower') {
+      const toppled = towerToppledCount();
+      const fraction = state.towerTotal === 0 ? 0 : toppled / state.towerTotal;
+      if (!state.result && fraction >= CHALLENGE.tower.needToppled) {
+        state.score = toppled * 25 + state.ballsLeft * 150;
+        finishChallenge(true, 'Tower toppled!', `${toppled} of ${state.towerTotal} blocks down — ${Math.round(fraction * 100)}% cleared. Score ${state.score}.`);
+      } else if (!state.result && state.ballsLeft === 0) {
+        // Wait for the last balls to settle before calling it.
+        const moving = state.bodies.some((b) => !b.static && !b.dead && !b.asleep && Math.hypot(b.vx, b.vy) > 30);
+        if (!moving) {
+          state.score = toppled * 25;
+          finishChallenge(false, 'Out of balls', `${toppled} of ${state.towerTotal} blocks down — needed ${Math.round(CHALLENGE.tower.needToppled * 100)}%. Score ${state.score}.`);
+        }
+      }
+    }
+    if (state.mode === 'cart' && state.cartLaunched) {
+      let best = 0;
+      for (const body of state.cartParts) {
+        if (!body.dead) best = Math.max(best, body.x);
+      }
+      state.cartBest = Math.max(state.cartBest, best);
+      if (!state.result && best >= CHALLENGE.cart.flagX) {
+        state.score = Math.round(best * 2) + 500;
+        finishChallenge(true, 'Flag reached!', `The cart rolled ${Math.round(best)}px to the flag. Score ${state.score}.`);
+      } else if (!state.result) {
+        const moving = state.cartParts.some((b) => !b.dead && !b.asleep && Math.hypot(b.vx, b.vy) > 25);
+        if (!moving && state.cartParts.length > 0) {
+          state.score = Math.round(state.cartBest * 2);
+          finishChallenge(false, 'Cart stopped short', `Best distance ${Math.round(state.cartBest)}px — the flag is at ${CHALLENGE.cart.flagX}px. Rebuild and launch again.`);
+        }
+      }
+    }
+  }
+
+  /** One fixed step: physics, particles, challenge checks, clean-up. */
+  function step(dt) {
+    state.elapsed += dt;
+    const events = [];
+    const wind = state.windOn ? 90 * Math.sin(state.elapsed * 0.7) : 0;
+    stepPhysics(state.bodies, state.joints, dt, {
+      gravityScale: state.gravityScale,
+      wind,
+      drag: state.drag,
+      events,
+      onBreak,
+    });
+    for (const event of events) {
+      spawnParticles(event.x, event.y, 4, '#cbb98a', 'dust');
+      state.shake = Math.min(8, state.shake + Math.min(3, event.strength / 600));
+    }
+    // Particles drift and fade.
+    for (let i = state.particles.length - 1; i >= 0; i -= 1) {
+      const p = state.particles[i];
+      p.life += dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 500 * dt;
+      if (p.life >= p.maxLife) state.particles.splice(i, 1);
+    }
+    state.shake = Math.max(0, state.shake - dt * 26);
+    // Bodies that fell out of the yard are gone.
+    for (const body of state.bodies) {
+      if (!body.static && !body.dead && body.y > 900) body.dead = true;
+    }
+    for (let i = state.bodies.length - 1; i >= 0; i -= 1) {
+      if (state.bodies[i].dead) state.bodies.splice(i, 1);
+    }
+    updateChallenges(dt);
+  }
+
+  function reset() {
+    setMode(state.mode);
+  }
+
+  /** Cycle gravity 1g -> half -> weightless, and toggle the wind. */
+  function setGravity() {
+    state.gravityScale = state.gravityScale === 1 ? 0.5 : state.gravityScale === 0.5 ? 0 : 1;
+    for (const body of state.bodies) {
+      if (!body.static) { body.asleep = false; body.sleepTimer = 0; }
+    }
+  }
+
+  function setWind() {
+    state.windOn = !state.windOn;
+  }
+
+  setMode('free');
+  return {
+    state,
+    setMode,
+    reset,
+    step,
+    spawnBall,
+    spawnBox,
+    spawnWheel,
+    spawnSpan,
+    spawnSpring,
+    removeBodyAt,
+    detonate,
+    testBridge,
+    fireCannon,
+    launchCart,
+    spawnParticles,
+    setGravity,
+    setWind,
+  };
+}
+
+/** The challenge's goal line, for the HUD. */
+export function modeGoal(mode) {
+  const found = MODES.find((m) => m.id === mode);
+  return found ? found.goal : '';
 }
