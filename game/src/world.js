@@ -125,9 +125,10 @@ export function createWorld(random) {
   function setupTower() {
     const c = CHALLENGE.tower;
     const size = 46;
-    // A pyramid with a gap in the second row: the missing crates make it properly
-    // tippy — a good hit brings the whole stack down, a glancing one does not.
-    const rows = [5, 3, 2, 1];
+    // A tall, narrow stack, two crates wide and six high: it stands fine on its
+    // own, but a good hit at the base brings the whole column down like
+    // dominoes — a pyramid is too stable to topple reliably.
+    const rows = [2, 2, 2, 2, 2, 2];
     const baseY = c.platformY - size / 2;
     const cx = c.platformX + c.platformW / 2;
     rows.forEach((count, row) => {
