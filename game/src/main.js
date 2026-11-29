@@ -1,17 +1,19 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
+// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s
+// steps (several in a slow frame, none in a fast one), and the renderer paints what is
+// there. The game moves between three screens: title, play and paused. The toolbar and
+// mode buttons are built from config.js so the DOM always matches the tools.
 //
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
+// ?seed=N fixes the scene's randomness. ?shot=start|play|end (with &seed=N) stages
+// that scene instead of running the loop, paints it twice and sets window.__shotReady
+// for a screenshot.
+import { BEST_KEY, MODES, STEP, TOOLS } from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
+import { createWorld, modeGoal } from './world.js';
 import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { createRenderer, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 import { stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
+/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped. */
 const MAX_FRAME = 0.25;
 
 const params = new URLSearchParams(window.location.search);
@@ -24,17 +26,17 @@ const status = document.getElementById('status');
 const world = createWorld(createRandom(seed));
 const renderer = createRenderer(canvas);
 
-function readBest() {
+function readBest(mode) {
   try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
+    return Number.parseInt(window.localStorage.getItem(`${BEST_KEY}.${mode}`) ?? '0', 10) || 0;
   } catch {
     return 0;
   }
 }
 
-function saveBest(value) {
+function saveBest(mode, value) {
   try {
-    window.localStorage.setItem(BEST_KEY, String(value));
+    window.localStorage.setItem(`${BEST_KEY}.${mode}`, String(value));
   } catch {
     // Storage can be off (private windows): the best score then lasts this visit only.
   }
@@ -44,7 +46,7 @@ function runShot(name) {
   const scene = stageShot(name, world);
   let painted = 0;
   function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+    renderer.draw(world.state, scene.screen, scene.best, null);
     painted += 1;
     if (painted < 2) requestAnimationFrame(paint);
     else window.__shotReady = true;
@@ -53,53 +55,127 @@ function runShot(name) {
 }
 
 function runGame() {
-  const input = createInput(canvas);
+  const input = createInput(canvas, world);
   let screen = SCREEN_TITLE;
-  let best = readBest();
+  let best = readBest(world.state.mode);
   let accumulator = 0;
   let last = performance.now();
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
+  // ---- DOM: toolbar, mode buttons, header controls ----
+  const toolbar = document.getElementById('toolbar');
+  const toolButtons = new Map();
+  TOOLS.forEach((toolDef, index) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tool';
+    button.textContent = `${index + 1} ${toolDef.label}`;
+    button.title = toolDef.hint;
+    button.addEventListener('click', () => selectTool(toolDef.id));
+    toolbar.appendChild(button);
+    toolButtons.set(toolDef.id, button);
+  });
+
+  const modeBar = document.getElementById('modes');
+  const modeButtons = new Map();
+  for (const modeDef of MODES) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'mode';
+    button.textContent = modeDef.label;
+    button.addEventListener('click', () => selectMode(modeDef.id));
+    modeBar.appendChild(button);
+    modeButtons.set(modeDef.id, button);
+  }
+
+  const scoreEl = document.getElementById('score');
+  const hintEl = document.getElementById('hint');
+  const goalEl = document.getElementById('goal');
+  const actionBtn = document.getElementById('action');
+  const pauseBtn = document.getElementById('pause');
+  const gravityBtn = document.getElementById('gravity');
+  const windBtn = document.getElementById('wind');
+  const clearBtn = document.getElementById('clear');
+
+  function selectTool(id) {
+    input.setTool(id);
+    for (const [key, button] of toolButtons) button.classList.toggle('active', key === id);
+    const def = TOOLS.find((t) => t.id === id);
+    hintEl.textContent = def ? def.hint : '';
+    announce(def ? `${def.label}. ${def.hint}` : '');
+  }
+
+  function selectMode(id) {
+    world.setMode(id);
+    best = readBest(id);
+    for (const [key, button] of modeButtons) button.classList.toggle('active', key === id);
+    goalEl.textContent = modeGoal(id);
+    actionBtn.textContent = id === 'bridge' ? 'TEST BRIDGE' : id === 'cart' ? 'LAUNCH' : id === 'tower' ? 'CLICK SCENE TO FIRE' : 'FREE PLAY';
+    actionBtn.disabled = id === 'tower' || id === 'free';
+    announce(`${MODES.find((m) => m.id === id).label}. ${modeGoal(id)}`);
+  }
+
+  actionBtn.addEventListener('click', () => {
+    if (world.state.mode === 'bridge') world.testBridge();
+    else if (world.state.mode === 'cart') world.launchCart();
+  });
+  pauseBtn.addEventListener('click', () => togglePause());
+  gravityBtn.addEventListener('click', () => { world.setGravity(); refreshToggles(); });
+  windBtn.addEventListener('click', () => { world.setWind(); refreshToggles(); });
+  clearBtn.addEventListener('click', () => { world.reset(); announce('Cleared.'); });
+
+  function refreshToggles() {
+    gravityBtn.textContent = `Gravity ${world.state.gravityScale === 1 ? '1g' : world.state.gravityScale === 0.5 ? '0.5g' : '0g'}`;
+    windBtn.textContent = `Wind ${world.state.windOn ? 'on' : 'off'}`;
+    windBtn.classList.toggle('active', world.state.windOn);
+  }
+
   function announce(message) {
     status.textContent = message;
+  }
+
+  // ---- Screens and the loop ----
+  let lastScoreText = '';
+  function refreshHud() {
+    const s = world.state;
+    const parts = s.mode === 'bridge' ? ` · Parts ${s.partsUsed}/12` : '';
+    const balls = s.mode === 'tower' ? ` · Balls ${s.ballsLeft}` : '';
+    const dist = s.mode === 'cart' && s.cartLaunched ? ` · Best ${Math.round(s.cartBest)}px` : '';
+    const text = `Score ${s.score} · Best ${best}${parts}${balls}${dist}`;
+    if (text !== lastScoreText) {
+      lastScoreText = text;
+      scoreEl.textContent = text;
+    }
+    if (s.message) {
+      goalEl.textContent = s.message;
+      s.message = '';
+    }
+  }
+
+  function togglePause() {
+    if (screen === SCREEN_PLAY) {
+      screen = SCREEN_PAUSED;
+      world.state.paused = true;
+      announce('Paused.');
+    } else if (screen === SCREEN_PAUSED) {
+      screen = SCREEN_PLAY;
+      world.state.paused = false;
+      announce('Playing.');
+    }
   }
 
   function startGame() {
     world.reset();
     accumulator = 0;
     screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+    world.state.paused = false;
+    announce('Playing. Build something.');
   }
 
   function handleActions() {
     const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-  }
-
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
-    }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+    if (actions & ACTION_CONFIRM && screen === SCREEN_TITLE) startGame();
+    else if (actions & ACTION_PAUSE && (screen === SCREEN_PLAY || screen === SCREEN_PAUSED)) togglePause();
+    else if (actions & ACTION_CONFIRM && screen === SCREEN_PAUSED) togglePause();
   }
 
   function frame(now) {
@@ -107,26 +183,46 @@ function runGame() {
     accumulator += Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
     handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
+    if (screen === SCREEN_PLAY && !world.state.paused) {
+      while (accumulator >= STEP) {
+        world.step(STEP);
         accumulator -= STEP;
+        if (world.state.result && world.state.score > best) {
+          best = world.state.score;
+          saveBest(world.state.mode, best);
+        }
       }
     } else {
       accumulator = 0;
     }
-    renderer.draw(world.state, screen, best);
+    refreshHud();
+    renderer.draw(world.state, screen, best, input.ghost);
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
+  // Leaving the tab pauses a running game rather than letting things fall unseen.
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
+    if (document.hidden && screen === SCREEN_PLAY) togglePause();
   });
 
-  announce('Block Dodger. Press Space or click to start.');
+  selectTool('grab');
+  selectMode('free');
+  refreshToggles();
+  announce('Timberworks. Click anywhere to start.');
+  // Debug handle for playtests: state, score and a one-line summary.
+  window.__timber = {
+    world,
+    input,
+    screen: () => screen,
+    summary: () => JSON.stringify({
+      mode: world.state.mode,
+      bodies: world.state.bodies.length,
+      joints: world.state.joints.length,
+      score: world.state.score,
+      result: world.state.result,
+      parts: world.state.partsUsed,
+      balls: world.state.ballsLeft,
+    }),
+  };
   requestAnimationFrame(frame);
 }
 
